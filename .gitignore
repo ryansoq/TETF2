@@ -1,0 +1,6 @@
+test_runner
+example_mnist
+*.dot
+*.png
+*.svg
+build/
