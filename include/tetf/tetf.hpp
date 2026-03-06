@@ -446,6 +446,147 @@ public:
         return out;
     }
 
+    // ------------------------------------------------------------
+    // Softmax（獨立版，attention 需要）
+    // forward: p_i = e^(x_i - max) / Σ e^(x_j - max)  （每 row 獨立）
+    // backward: ∂L/∂x_i = p_i (∂L/∂p_i - Σ_j p_j ∂L/∂p_j)
+    // ------------------------------------------------------------
+    Ptr softmax() {
+        auto self = shared_from_this();
+        assert(ndim() == 2 && "softmax: need 2D tensor");
+        int M = shape_[0], N = shape_[1];
+        auto out = zeros(shape_);
+        out->op_ = "softmax";
+        out->prev_ = {self};
+
+        for (int i = 0; i < M; i++) {
+            float max_val = *std::max_element(data_.begin() + i * N, data_.begin() + (i + 1) * N);
+            float sum = 0;
+            for (int j = 0; j < N; j++) {
+                out->data_[i * N + j] = std::exp(data_[i * N + j] - max_val);
+                sum += out->data_[i * N + j];
+            }
+            for (int j = 0; j < N; j++)
+                out->data_[i * N + j] /= sum;
+        }
+
+        std::vector<float> out_data = out->data_;
+        out->backward_fn_ = [self, out_data, M, N, w = std::weak_ptr<Tensor>(out)] {
+            if (auto out = w.lock()) {
+                for (int i = 0; i < M; i++) {
+                    float dot = 0;
+                    for (int j = 0; j < N; j++)
+                        dot += out_data[i * N + j] * out->grad_[i * N + j];
+                    for (int j = 0; j < N; j++)
+                        self->grad_[i * N + j] += out_data[i * N + j] * (out->grad_[i * N + j] - dot);
+                }
+            }
+        };
+        return out;
+    }
+
+    // ------------------------------------------------------------
+    // Embedding lookup
+    // weight: [vocab_size, dim], indices → 輸出 [seq_len, dim]
+    // backward: 梯度累加回 weight 對應 rows
+    // ------------------------------------------------------------
+    static Ptr embedding(const Ptr& weight, const std::vector<int>& indices) {
+        assert(weight->ndim() == 2);
+        int dim = weight->shape_[1];
+        int seq_len = static_cast<int>(indices.size());
+        auto out = zeros({seq_len, dim});
+        out->op_ = "embed";
+        out->prev_ = {weight};
+
+        for (int i = 0; i < seq_len; i++)
+            for (int j = 0; j < dim; j++)
+                out->data_[i * dim + j] = weight->data_[indices[i] * dim + j];
+
+        out->backward_fn_ = [weight, indices, dim, seq_len, w = std::weak_ptr<Tensor>(out)] {
+            if (auto out = w.lock()) {
+                for (int i = 0; i < seq_len; i++)
+                    for (int j = 0; j < dim; j++)
+                        weight->grad_[indices[i] * dim + j] += out->grad_[i * dim + j];
+            }
+        };
+        return out;
+    }
+
+    // ------------------------------------------------------------
+    // Transpose — 2D 矩陣轉置
+    // [M, N] → [N, M]
+    // backward: 轉置回去
+    // ------------------------------------------------------------
+    Ptr transpose() {
+        auto self = shared_from_this();
+        assert(ndim() == 2 && "transpose: need 2D tensor");
+        int M = shape_[0], N = shape_[1];
+        auto out = zeros({N, M});
+        out->op_ = "T";
+        out->prev_ = {self};
+
+        for (int i = 0; i < M; i++)
+            for (int j = 0; j < N; j++)
+                out->data_[j * M + i] = data_[i * N + j];
+
+        out->backward_fn_ = [self, M, N, w = std::weak_ptr<Tensor>(out)] {
+            if (auto out = w.lock()) {
+                for (int i = 0; i < M; i++)
+                    for (int j = 0; j < N; j++)
+                        self->grad_[i * N + j] += out->grad_[j * M + i];
+            }
+        };
+        return out;
+    }
+
+    // ------------------------------------------------------------
+    // Scalar multiply: element-wise 乘以常數
+    // backward: ∂L/∂x = scalar × ∂L/∂out
+    // ------------------------------------------------------------
+    Ptr scale(float s) {
+        auto self = shared_from_this();
+        auto out = zeros(shape_);
+        out->op_ = "scale";
+        out->prev_ = {self};
+
+        for (int i = 0; i < size(); i++)
+            out->data_[i] = data_[i] * s;
+
+        out->backward_fn_ = [self, s, w = std::weak_ptr<Tensor>(out)] {
+            if (auto out = w.lock()) {
+                for (int i = 0; i < self->size(); i++)
+                    self->grad_[i] += s * out->grad_[i];
+            }
+        };
+        return out;
+    }
+
+    // ------------------------------------------------------------
+    // Causal mask — 上三角設為 -1e9（未來位置不可看）
+    // backward: mask 位置梯度為 0
+    // ------------------------------------------------------------
+    Ptr causal_mask() {
+        auto self = shared_from_this();
+        assert(ndim() == 2 && shape_[0] == shape_[1] && "causal_mask: need square 2D");
+        int S = shape_[0];
+        auto out = zeros(shape_);
+        out->op_ = "mask";
+        out->prev_ = {self};
+
+        for (int i = 0; i < S; i++)
+            for (int j = 0; j < S; j++)
+                out->data_[i * S + j] = (j > i) ? -1e9f : data_[i * S + j];
+
+        out->backward_fn_ = [self, S, w = std::weak_ptr<Tensor>(out)] {
+            if (auto out = w.lock()) {
+                for (int i = 0; i < S; i++)
+                    for (int j = 0; j < S; j++)
+                        if (j <= i) self->grad_[i * S + j] += out->grad_[i * S + j];
+            }
+        };
+        return out;
+    }
+
     // ========================================================================
     // 反向傳播
     // ========================================================================
@@ -572,6 +713,11 @@ inline TensorPtr mse_loss(const TensorPtr& pred, const TensorPtr& target) {
 // add_bias 全域函數
 inline TensorPtr add_bias(const TensorPtr& a, const TensorPtr& bias) {
     return Tensor::add_bias(a, bias);
+}
+
+// embedding 全域函數
+inline TensorPtr embedding(const TensorPtr& weight, const std::vector<int>& indices) {
+    return Tensor::embedding(weight, indices);
 }
 
 } // namespace tetf

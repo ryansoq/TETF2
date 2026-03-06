@@ -271,6 +271,123 @@ TEST(to_dot) {
     assert(dot.find("matmul") != std::string::npos);
 }
 
+// ===== Softmax =====
+
+TEST(softmax_forward) {
+    auto a = Tensor::from_data({1, 3}, {1.0, 2.0, 3.0});
+    auto b = a->softmax();
+    // 驗證加總 = 1
+    float sum = b->data_[0] + b->data_[1] + b->data_[2];
+    ASSERT_NEAR(sum, 1.0f, 1e-5);
+    // 最大值應該有最大機率
+    assert(b->data_[2] > b->data_[1] && b->data_[1] > b->data_[0]);
+}
+
+TEST(softmax_backward) {
+    // softmax → cross_entropy 的組合測試梯度
+    auto a = Tensor::from_data({1, 3}, {1.0, 2.0, 3.0});
+    auto b = a->softmax();
+    // 用 MSE loss 驅動 backward（避免 backward() 覆蓋 grad）
+    auto target = Tensor::from_data({1, 3}, {1.0, 0.0, 0.0});
+    auto loss = mse_loss(b->reshape({3}), target->reshape({3}));
+    loss->backward();
+    // 數值梯度檢查：梯度不應該是 NaN
+    for (int i = 0; i < 3; i++) assert(!std::isnan(a->grad_[i]));
+    // class 0 的 softmax 太小，loss 要增大它 → 梯度應為負（要增加 logit）
+    assert(a->grad_[0] < 0);
+}
+
+// ===== Embedding =====
+
+TEST(embedding_forward) {
+    auto W = Tensor::from_data({3, 2}, {0.1, 0.2, 0.3, 0.4, 0.5, 0.6});
+    auto out = Tensor::embedding(W, {2, 0});
+    assert(out->shape_[0] == 2 && out->shape_[1] == 2);
+    ASSERT_NEAR(out->data_[0], 0.5f, 1e-6);  // W[2]
+    ASSERT_NEAR(out->data_[2], 0.1f, 1e-6);  // W[0]
+}
+
+TEST(embedding_backward) {
+    auto W = Tensor::from_data({3, 2}, {0.1, 0.2, 0.3, 0.4, 0.5, 0.6});
+    W->requires_grad_ = true;
+    auto out = Tensor::embedding(W, {1, 1});  // 同一 row 兩次
+    out->grad_ = {1, 1, 1, 1};
+    out->backward();
+    // W[1] 的梯度應該累加兩次 = [2, 2]
+    ASSERT_NEAR(W->grad_[2], 2.0f, 1e-6);
+    ASSERT_NEAR(W->grad_[3], 2.0f, 1e-6);
+}
+
+// ===== Transpose =====
+
+TEST(transpose_forward) {
+    auto a = Tensor::from_data({2, 3}, {1, 2, 3, 4, 5, 6});
+    auto b = a->transpose();
+    assert(b->shape_[0] == 3 && b->shape_[1] == 2);
+    ASSERT_NEAR(b->data_[0], 1.0f, 1e-6);  // (0,0)
+    ASSERT_NEAR(b->data_[1], 4.0f, 1e-6);  // (0,1) = a(1,0)
+    ASSERT_NEAR(b->data_[4], 3.0f, 1e-6);  // (2,0) = a(0,2)
+}
+
+TEST(transpose_backward) {
+    // 驗證 transpose backward: matmul(x, W).transpose() 的梯度
+    auto x = Tensor::from_data({2, 3}, {1, 2, 3, 4, 5, 6});
+    auto b = x->transpose();  // [3,2]
+    // 用一個 matmul 接 loss 驅動梯度
+    auto W = Tensor::from_data({2, 1}, {1.0, 1.0});
+    auto c = matmul(b, W);  // [3,1]
+    auto target = Tensor::from_data({3, 1}, {0, 0, 0});
+    auto loss = mse_loss(c->reshape({3}), target->reshape({3}));
+    loss->backward();
+    // 梯度不應為 NaN 且不全為零
+    bool has_nonzero = false;
+    for (int i = 0; i < x->size(); i++) {
+        assert(!std::isnan(x->grad_[i]));
+        if (std::abs(x->grad_[i]) > 1e-8) has_nonzero = true;
+    }
+    assert(has_nonzero);
+}
+
+// ===== Scale =====
+
+TEST(scale_forward) {
+    auto a = Tensor::from_data({2}, {3.0, 4.0});
+    auto b = a->scale(2.0f);
+    ASSERT_NEAR(b->data_[0], 6.0f, 1e-6);
+    ASSERT_NEAR(b->data_[1], 8.0f, 1e-6);
+}
+
+TEST(scale_backward) {
+    auto a = Tensor::from_data({2}, {3.0, 4.0});
+    auto b = a->scale(2.0f);
+    b->grad_ = {1.0f, 1.0f};
+    b->backward();
+    ASSERT_NEAR(a->grad_[0], 2.0f, 1e-6);
+    ASSERT_NEAR(a->grad_[1], 2.0f, 1e-6);
+}
+
+// ===== Causal Mask =====
+
+TEST(causal_mask_forward) {
+    auto a = Tensor::from_data({3, 3}, {1,1,1, 1,1,1, 1,1,1});
+    auto b = a->causal_mask();
+    ASSERT_NEAR(b->data_[0], 1.0f, 1e-6);   // (0,0) 可看
+    assert(b->data_[1] < -1e8);               // (0,1) 未來 → masked
+    assert(b->data_[2] < -1e8);               // (0,2) 未來 → masked
+    ASSERT_NEAR(b->data_[4], 1.0f, 1e-6);    // (1,1) 可看
+}
+
+TEST(causal_mask_backward) {
+    auto a = Tensor::from_data({2, 2}, {1, 2, 3, 4});
+    auto b = a->causal_mask();
+    b->grad_ = {1, 1, 1, 1};
+    b->backward();
+    ASSERT_NEAR(a->grad_[0], 1.0f, 1e-6);   // (0,0) 可看
+    ASSERT_NEAR(a->grad_[1], 0.0f, 1e-6);   // (0,1) masked → 梯度 0
+    ASSERT_NEAR(a->grad_[2], 1.0f, 1e-6);   // (1,0) 可看
+    ASSERT_NEAR(a->grad_[3], 1.0f, 1e-6);   // (1,1) 可看
+}
+
 // ===== Main =====
 
 int main() {
